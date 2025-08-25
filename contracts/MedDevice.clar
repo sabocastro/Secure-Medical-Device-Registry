@@ -1,0 +1,311 @@
+(define-constant ERR-NOT-FOUND (err u404))
+(define-constant ERR-NOT-AUTHORIZED (err u403))
+(define-constant ERR-ALREADY-EXISTS (err u409))
+(define-constant ERR-INVALID-INPUT (err u400))
+(define-constant ERR-DEVICE-RECALLED (err u423))
+
+(define-data-var next-device-id uint u1)
+(define-data-var next-maintenance-id uint u1)
+(define-data-var contract-owner principal tx-sender)
+
+(define-map devices
+  { device-id: uint }
+  {
+    serial-number: (string-ascii 64),
+    manufacturer: (string-ascii 128),
+    model: (string-ascii 128),
+    device-type: (string-ascii 64),
+    owner: principal,
+    status: (string-ascii 32),
+    manufacture-date: uint,
+    registration-block: uint,
+    is-recalled: bool,
+    recall-reason: (optional (string-ascii 256))
+  }
+)
+
+(define-map device-maintenance
+  { maintenance-id: uint }
+  {
+    device-id: uint,
+    maintenance-type: (string-ascii 64),
+    description: (string-ascii 512),
+    technician: principal,
+    maintenance-date: uint,
+    next-maintenance-due: (optional uint),
+    cost: (optional uint)
+  }
+)
+
+(define-map device-transfers
+  { device-id: uint, transfer-block: uint }
+  {
+    from-owner: principal,
+    to-owner: principal,
+    transfer-reason: (string-ascii 256),
+    approved: bool
+  }
+)
+
+(define-map user-devices
+  { owner: principal }
+  { device-ids: (list 1000 uint) }
+)
+
+(define-map device-recalls
+  { device-id: uint }
+  {
+    recall-date: uint,
+    recall-authority: principal,
+    severity-level: (string-ascii 16),
+    affected-lot-numbers: (list 100 (string-ascii 32)),
+    recall-notice: (string-ascii 1024)
+  }
+)
+
+(define-map manufacturer-devices
+  { manufacturer: (string-ascii 128) }
+  { device-count: uint, device-ids: (list 10000 uint) }
+)
+
+(define-public (register-device 
+  (serial-number (string-ascii 64))
+  (manufacturer (string-ascii 128))
+  (model (string-ascii 128))
+  (device-type (string-ascii 64))
+  (manufacture-date uint))
+  (let ((device-id (var-get next-device-id))
+        (current-block stacks-block-height))
+    (asserts! (> (len serial-number) u0) ERR-INVALID-INPUT)
+    (asserts! (> (len manufacturer) u0) ERR-INVALID-INPUT)
+    (asserts! (> (len model) u0) ERR-INVALID-INPUT)
+    (asserts! (> (len device-type) u0) ERR-INVALID-INPUT)
+    
+    (map-set devices
+      { device-id: device-id }
+      {
+        serial-number: serial-number,
+        manufacturer: manufacturer,
+        model: model,
+        device-type: device-type,
+        owner: tx-sender,
+        status: "active",
+        manufacture-date: manufacture-date,
+        registration-block: current-block,
+        is-recalled: false,
+        recall-reason: none
+      }
+    )
+    
+    (update-user-devices tx-sender device-id)
+    (update-manufacturer-devices manufacturer device-id)
+    (var-set next-device-id (+ device-id u1))
+    (ok device-id)
+  )
+)
+
+(define-public (transfer-device (device-id uint) (new-owner principal) (reason (string-ascii 256)))
+  (let ((device-data (unwrap! (map-get? devices { device-id: device-id }) ERR-NOT-FOUND))
+        (current-block stacks-block-height))
+    (asserts! (is-eq tx-sender (get owner device-data)) ERR-NOT-AUTHORIZED)
+    (asserts! (not (get is-recalled device-data)) ERR-DEVICE-RECALLED)
+    (asserts! (not (is-eq tx-sender new-owner)) ERR-INVALID-INPUT)
+    
+    (map-set device-transfers
+      { device-id: device-id, transfer-block: current-block }
+      {
+        from-owner: tx-sender,
+        to-owner: new-owner,
+        transfer-reason: reason,
+        approved: false
+      }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (approve-transfer (device-id uint) (transfer-block uint))
+  (let ((transfer-data (unwrap! (map-get? device-transfers { device-id: device-id, transfer-block: transfer-block }) ERR-NOT-FOUND))
+        (device-data (unwrap! (map-get? devices { device-id: device-id }) ERR-NOT-FOUND)))
+    (asserts! (is-eq tx-sender (get to-owner transfer-data)) ERR-NOT-AUTHORIZED)
+    (asserts! (not (get approved transfer-data)) ERR-ALREADY-EXISTS)
+    
+    (map-set device-transfers
+      { device-id: device-id, transfer-block: transfer-block }
+      (merge transfer-data { approved: true })
+    )
+    
+    (map-set devices
+      { device-id: device-id }
+      (merge device-data { owner: (get to-owner transfer-data) })
+    )
+    
+    (remove-device-from-user (get from-owner transfer-data) device-id)
+    (update-user-devices (get to-owner transfer-data) device-id)
+    (ok true)
+  )
+)
+
+(define-public (add-maintenance-record 
+  (device-id uint)
+  (maintenance-type (string-ascii 64))
+  (description (string-ascii 512))
+  (maintenance-date uint)
+  (next-due (optional uint))
+  (cost (optional uint)))
+  (let ((device-data (unwrap! (map-get? devices { device-id: device-id }) ERR-NOT-FOUND))
+        (maintenance-id (var-get next-maintenance-id)))
+    (asserts! (is-eq tx-sender (get owner device-data)) ERR-NOT-AUTHORIZED)
+    (asserts! (> (len maintenance-type) u0) ERR-INVALID-INPUT)
+    (asserts! (> (len description) u0) ERR-INVALID-INPUT)
+    
+    (map-set device-maintenance
+      { maintenance-id: maintenance-id }
+      {
+        device-id: device-id,
+        maintenance-type: maintenance-type,
+        description: description,
+        technician: tx-sender,
+        maintenance-date: maintenance-date,
+        next-maintenance-due: next-due,
+        cost: cost
+      }
+    )
+    
+    (var-set next-maintenance-id (+ maintenance-id u1))
+    (ok maintenance-id)
+  )
+)
+
+(define-public (update-device-status (device-id uint) (new-status (string-ascii 32)))
+  (let ((device-data (unwrap! (map-get? devices { device-id: device-id }) ERR-NOT-FOUND)))
+    (asserts! (is-eq tx-sender (get owner device-data)) ERR-NOT-AUTHORIZED)
+    (asserts! (> (len new-status) u0) ERR-INVALID-INPUT)
+    
+    (map-set devices
+      { device-id: device-id }
+      (merge device-data { status: new-status })
+    )
+    (ok true)
+  )
+)
+
+(define-public (issue-recall 
+  (device-id uint)
+  (severity-level (string-ascii 16))
+  (affected-lots (list 100 (string-ascii 32)))
+  (recall-notice (string-ascii 1024)))
+  (let ((device-data (unwrap! (map-get? devices { device-id: device-id }) ERR-NOT-FOUND))
+        (current-block stacks-block-height))
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (asserts! (not (get is-recalled device-data)) ERR-ALREADY-EXISTS)
+    
+    (map-set devices
+      { device-id: device-id }
+      (merge device-data { 
+        is-recalled: true, 
+        recall-reason: (some (unwrap-panic (as-max-len? recall-notice u256))),
+        status: "recalled"
+      })
+    )
+    
+    (map-set device-recalls
+      { device-id: device-id }
+      {
+        recall-date: current-block,
+        recall-authority: tx-sender,
+        severity-level: severity-level,
+        affected-lot-numbers: affected-lots,
+        recall-notice: recall-notice
+      }
+    )
+    
+    (ok true)
+  )
+)
+
+(define-public (set-contract-owner (new-owner principal))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (var-set contract-owner new-owner)
+    (ok true)
+  )
+)
+
+(define-read-only (get-device (device-id uint))
+  (map-get? devices { device-id: device-id })
+)
+
+(define-read-only (get-maintenance-record (maintenance-id uint))
+  (map-get? device-maintenance { maintenance-id: maintenance-id })
+)
+
+(define-read-only (get-device-transfer (device-id uint) (transfer-block uint))
+  (map-get? device-transfers { device-id: device-id, transfer-block: transfer-block })
+)
+
+(define-read-only (get-user-devices (owner principal))
+  (default-to { device-ids: (list) } (map-get? user-devices { owner: owner }))
+)
+
+(define-read-only (get-recall-info (device-id uint))
+  (map-get? device-recalls { device-id: device-id })
+)
+
+(define-read-only (get-manufacturer-devices (manufacturer (string-ascii 128)))
+  (default-to { device-count: u0, device-ids: (list) } (map-get? manufacturer-devices { manufacturer: manufacturer }))
+)
+
+(define-read-only (is-device-recalled (device-id uint))
+  (match (map-get? devices { device-id: device-id })
+    device-data (get is-recalled device-data)
+    false
+  )
+)
+
+(define-read-only (get-next-device-id)
+  (var-get next-device-id)
+)
+
+(define-read-only (get-contract-owner)
+  (var-get contract-owner)
+)
+
+(define-private (update-user-devices (user principal) (device-id uint))
+  (let ((current-devices (get device-ids (get-user-devices user))))
+    (map-set user-devices
+      { owner: user }
+      { device-ids: (unwrap-panic (as-max-len? (append current-devices device-id) u1000)) }
+    )
+  )
+)
+
+(define-private (remove-device-from-user (user principal) (target-device-id uint))
+  (let ((current-devices (get device-ids (get-user-devices user)))
+        (filtered-devices (fold filter-device-helper current-devices { target: target-device-id, result: (list) })))
+    (map-set user-devices
+      { owner: user }
+      { device-ids: (get result filtered-devices) }
+    )
+  )
+)
+
+(define-private (filter-device-helper (device-id uint) (acc { target: uint, result: (list 1000 uint) }))
+  (if (is-eq device-id (get target acc))
+    acc
+    { target: (get target acc), result: (unwrap-panic (as-max-len? (append (get result acc) device-id) u1000)) }
+  )
+)
+
+(define-private (update-manufacturer-devices (manufacturer (string-ascii 128)) (device-id uint))
+  (let ((current-data (get-manufacturer-devices manufacturer)))
+    (map-set manufacturer-devices
+      { manufacturer: manufacturer }
+      {
+        device-count: (+ (get device-count current-data) u1),
+        device-ids: (unwrap-panic (as-max-len? (append (get device-ids current-data) device-id) u10000))
+      }
+    )
+  )
+)
