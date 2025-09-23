@@ -3,9 +3,13 @@
 (define-constant ERR-ALREADY-EXISTS (err u409))
 (define-constant ERR-INVALID-INPUT (err u400))
 (define-constant ERR-DEVICE-RECALLED (err u423))
+(define-constant ERR-CERT-EXPIRED (err u410))
+(define-constant ERR-CERT-REVOKED (err u411))
 
 (define-data-var next-device-id uint u1)
 (define-data-var next-maintenance-id uint u1)
+(define-data-var next-cert-id uint u1)
+(define-data-var next-audit-id uint u1)
 (define-data-var contract-owner principal tx-sender)
 
 (define-map devices
@@ -66,6 +70,41 @@
 (define-map manufacturer-devices
   { manufacturer: (string-ascii 128) }
   { device-count: uint, device-ids: (list 10000 uint) }
+)
+
+(define-map authorized-certifiers
+  { certifier: principal }
+  { authorized: bool }
+)
+
+(define-map device-certifications
+  { device-id: uint }
+  { cert-ids: (list 50 uint) }
+)
+
+(define-map certifications
+  { cert-id: uint }
+  {
+    device-id: uint,
+    certifier: principal,
+    cert-type: (string-ascii 64),
+    issue-date: uint,
+    expiration-date: uint,
+    metadata: (string-ascii 256),
+    is-revoked: bool,
+    revoke-reason: (optional (string-ascii 256))
+  }
+)
+
+(define-map certification-audit
+  { audit-id: uint }
+  {
+    action: (string-ascii 16),
+    cert-id: uint,
+    caller: principal,
+    timestamp: uint,
+    reason: (optional (string-ascii 256))
+  }
 )
 
 (define-public (register-device 
@@ -233,6 +272,87 @@
   )
 )
 
+(define-public (authorize-certifier (certifier principal))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (map-set authorized-certifiers { certifier: certifier } { authorized: true })
+    (ok true)
+  )
+)
+
+(define-public (revoke-certifier (certifier principal))
+  (begin
+    (asserts! (is-eq tx-sender (var-get contract-owner)) ERR-NOT-AUTHORIZED)
+    (map-set authorized-certifiers { certifier: certifier } { authorized: false })
+    (ok true)
+  )
+)
+
+(define-public (issue-certification
+  (device-id uint)
+  (cert-type (string-ascii 64))
+  (expiration-date uint)
+  (metadata (string-ascii 256)))
+  (let ((cert-id (var-get next-cert-id))
+        (current-block stacks-block-height)
+        (device-data (unwrap! (map-get? devices { device-id: device-id }) ERR-NOT-FOUND)))
+    (asserts! (is-authorized-certifier tx-sender) ERR-NOT-AUTHORIZED)
+    (asserts! (> expiration-date current-block) ERR-INVALID-INPUT)
+    (asserts! (> (len cert-type) u0) ERR-INVALID-INPUT)
+    
+    (map-set certifications
+      { cert-id: cert-id }
+      {
+        device-id: device-id,
+        certifier: tx-sender,
+        cert-type: cert-type,
+        issue-date: current-block,
+        expiration-date: expiration-date,
+        metadata: metadata,
+        is-revoked: false,
+        revoke-reason: none
+      }
+    )
+    
+    (add-cert-to-device device-id cert-id)
+    (add-audit-record "issue" cert-id none)
+    (var-set next-cert-id (+ cert-id u1))
+    (ok cert-id)
+  )
+)
+
+(define-public (renew-certification (cert-id uint) (new-expiration uint))
+  (let ((cert-data (unwrap! (map-get? certifications { cert-id: cert-id }) ERR-NOT-FOUND))
+        (current-block stacks-block-height))
+    (asserts! (is-authorized-certifier tx-sender) ERR-NOT-AUTHORIZED)
+    (asserts! (> new-expiration current-block) ERR-INVALID-INPUT)
+    (asserts! (not (get is-revoked cert-data)) ERR-CERT-REVOKED)
+    
+    (map-set certifications
+      { cert-id: cert-id }
+      (merge cert-data { expiration-date: new-expiration })
+    )
+    
+    (add-audit-record "renew" cert-id none)
+    (ok true)
+  )
+)
+
+(define-public (revoke-certification (cert-id uint) (reason (string-ascii 256)))
+  (let ((cert-data (unwrap! (map-get? certifications { cert-id: cert-id }) ERR-NOT-FOUND)))
+    (asserts! (is-authorized-certifier tx-sender) ERR-NOT-AUTHORIZED)
+    (asserts! (not (get is-revoked cert-data)) ERR-ALREADY-EXISTS)
+    
+    (map-set certifications
+      { cert-id: cert-id }
+      (merge cert-data { is-revoked: true, revoke-reason: (some reason) })
+    )
+    
+    (add-audit-record "revoke" cert-id (some reason))
+    (ok true)
+  )
+)
+
 (define-read-only (get-device (device-id uint))
   (map-get? devices { device-id: device-id })
 )
@@ -272,6 +392,29 @@
   (var-get contract-owner)
 )
 
+(define-read-only (get-device-certifications (device-id uint))
+  (default-to { cert-ids: (list) } (map-get? device-certifications { device-id: device-id }))
+)
+
+(define-read-only (get-certification (cert-id uint))
+  (map-get? certifications { cert-id: cert-id })
+)
+
+(define-read-only (is-device-compliant (device-id uint))
+  (let ((device-certs (get cert-ids (get-device-certifications device-id)))
+        (current-block stacks-block-height))
+    (> (len (filter is-cert-valid device-certs)) u0)
+  )
+)
+
+(define-read-only (is-authorized-certifier (certifier principal))
+  (default-to false (get authorized (map-get? authorized-certifiers { certifier: certifier })))
+)
+
+(define-read-only (get-audit-record (audit-id uint))
+  (map-get? certification-audit { audit-id: audit-id })
+)
+
 (define-private (update-user-devices (user principal) (device-id uint))
   (let ((current-devices (get device-ids (get-user-devices user))))
     (map-set user-devices
@@ -309,3 +452,40 @@
     )
   )
 )
+
+(define-private (add-cert-to-device (device-id uint) (cert-id uint))
+  (let ((current-certs (get cert-ids (get-device-certifications device-id))))
+    (map-set device-certifications
+      { device-id: device-id }
+      { cert-ids: (unwrap-panic (as-max-len? (append current-certs cert-id) u50)) }
+    )
+  )
+)
+
+(define-private (add-audit-record (action (string-ascii 16)) (cert-id uint) (reason (optional (string-ascii 256))))
+  (let ((audit-id (var-get next-audit-id)))
+    (map-set certification-audit
+      { audit-id: audit-id }
+      {
+        action: action,
+        cert-id: cert-id,
+        caller: tx-sender,
+        timestamp: stacks-block-height,
+        reason: reason
+      }
+    )
+    (var-set next-audit-id (+ audit-id u1))
+  )
+)
+
+(define-private (is-cert-valid (cert-id uint))
+  (match (map-get? certifications { cert-id: cert-id })
+    cert-data
+      (and
+        (not (get is-revoked cert-data))
+        (> (get expiration-date cert-data) stacks-block-height)
+      )
+    false
+  )
+)
+
