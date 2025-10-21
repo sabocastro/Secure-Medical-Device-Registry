@@ -489,3 +489,85 @@
   )
 )
 
+(define-private (get-device-compliance-score (device-id uint))
+  (let (
+    (device-data (map-get? devices { device-id: device-id }))
+    (cert-ids (get cert-ids (get-device-certifications device-id)))
+  )
+    (match device-data
+      device (let (
+        (is-recalled-flag (get is-recalled device))
+        (valid-certs (filter is-cert-valid cert-ids))
+        (has-valid-cert (> (len valid-certs) u0))
+      )
+        (if is-recalled-flag
+          u0
+          (if has-valid-cert u100 u50))
+      )
+      u0
+    )
+  )
+)
+
+(define-read-only (get-batch-device-summary (device-ids (list 50 uint)))
+  (ok {
+    total-queried: (len device-ids),
+    device-count: (fold count-valid-devices device-ids { count: u0 }),
+    summary-data: device-ids
+  })
+)
+
+(define-private (count-valid-devices (device-id uint) (acc { count: uint }))
+  (match (map-get? devices { device-id: device-id })
+    device { count: (+ (get count acc) u1) }
+    acc
+  )
+)
+
+(define-read-only (get-device-status-batch (device-ids (list 50 uint)))
+  (let (
+    (statuses (map get-single-device-status device-ids))
+  )
+    (ok {
+      total-devices: (len device-ids),
+      device-statuses: statuses
+    })
+  )
+)
+
+(define-private (get-single-device-status (device-id uint))
+  (match (map-get? devices { device-id: device-id })
+    device {
+      device-id: device-id,
+      status: (get status device),
+      is-recalled: (get is-recalled device),
+      compliance-score: (get-device-compliance-score device-id)
+    }
+    {
+      device-id: device-id,
+      status: "not-found",
+      is-recalled: false,
+      compliance-score: u0
+    }
+  )
+)
+
+(define-read-only (get-high-compliance-devices (device-ids (list 50 uint)) (min-score uint))
+  (ok (fold filter-high-compliance device-ids { compliant: (list), min: min-score }))
+)
+
+(define-private (filter-high-compliance (device-id uint) (acc { compliant: (list 50 uint), min: uint }))
+  (let (
+    (score (get-device-compliance-score device-id))
+  )
+    (if (>= score (get min acc))
+      { compliant: (unwrap-panic (as-max-len? (append (get compliant acc) device-id) u50)), min: (get min acc) }
+      acc
+    )
+  )
+)
+
+(define-read-only (batch-check-recalls (device-ids (list 50 uint)))
+  (ok (map is-device-recalled device-ids))
+)
+
